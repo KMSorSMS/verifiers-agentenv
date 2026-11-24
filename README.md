@@ -13,8 +13,10 @@ cd /mnt/qjh002/models/yzwliam/rl-prj/tinker-cookbook
 ~/.local/bin/uv venv --python 3.12 .venv-seta
 source .venv-seta/bin/activate
 
-~/.local/bin/uv pip install '../verifiers[harbor]'
-~/.local/bin/uv pip install --torch-backend cpu -e '.[verifiers]' ../verifiers-agentenv
+~/.local/bin/uv pip install --default-index https://mirrors.aliyun.com/pypi/simple \
+  '../verifiers[harbor]'
+~/.local/bin/uv pip install --default-index https://mirrors.aliyun.com/pypi/simple \
+  --torch-backend cpu -e '.[verifiers]' ../verifiers-agentenv
 ```
 
 已有客户端环境时，直接激活它并执行上面的安装命令。首次从 Dockerfile 构建模板还需要
