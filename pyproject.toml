@@ -9,7 +9,7 @@ description = "Run Harbor task environments in AgentENV microVMs with Verifiers"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "verifiers[harbor] @ git+https://github.com/PrimeIntellect-ai/verifiers.git@16cc409ec6c6512da99238598666f83daed20c2c",
+    "verifiers[harbor]",
     "e2b==2.28.0",
 ]
 
