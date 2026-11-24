@@ -1,0 +1,189 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from verifiers.v1.tasksets.harbor.taskset import verifier_box_data
+from verifiers.v1.utils.compile import resolve_runtime_config
+from verifiers.v1.utils.loaders import load_taskset, taskset_config_type
+from verifiers_agentenv import AgentENVTaskset, templates
+from verifiers_agentenv.runtime import AgentENVBackend, AgentENVConfig
+
+
+def make_task(root, name, *, image=False, separate=False):
+    task = root / name
+    env = task / "environment"
+    env.mkdir(parents=True)
+    (env / "Dockerfile").write_text(
+        "FROM ubuntu:24.04\nWORKDIR /custom\nCOPY seed /app/seed\n"
+    )
+    (env / "seed").write_bytes(b"seed")
+    (task / "instruction.md").write_text("Sort the files.")
+    tests = task / "tests"
+    tests.mkdir()
+    (tests / "test.sh").write_text("exit 0")
+    config = (
+        'version = "1.0"\n[environment]\ncpus = 1\nmemory = "2G"\nstorage = "10G"\n'
+    )
+    if image:
+        config += 'docker_image = "example.org/sample:v1"\n'
+    if separate:
+        config += '[verifier]\nenvironment_mode = "separate"\n'
+        (tests / "Dockerfile").write_text("FROM ubuntu:24.04\nCOPY . /tests\n")
+    (task / "task.toml").write_text(config)
+    return task
+
+
+class PluginTests(unittest.TestCase):
+    def test_discovery_and_per_row_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = make_task(root / "nested", "first")
+            other = make_task(root, "other", image=True, separate=True)
+            config = taskset_config_type("verifiers-agentenv")(
+                id="verifiers-agentenv",
+                local_tasks_dir=root,
+            )
+            taskset = load_taskset(config)
+            self.assertIsInstance(taskset, AgentENVTaskset)
+            a, b = list(taskset.load())
+            self.assertEqual(a.data.image, (first / "environment").as_uri())
+            self.assertEqual(a.data.prompt, "Sort the files.")
+            self.assertFalse(a.data.upload_environment)
+            self.assertEqual(b.data.image, "example.org/sample:v1")
+            self.assertEqual(
+                verifier_box_data(b.data).image, (other / "tests").as_uri()
+            )
+            runtime = AgentENVConfig(
+                import_path="verifiers_agentenv.runtime.AgentENVBackend"
+            )
+            resolved = resolve_runtime_config(runtime, a)
+            self.assertEqual(
+                (resolved.image, resolved.cpu, resolved.memory, resolved.disk),
+                (a.data.image, 1, 2, 10),
+            )
+            filtered = load_taskset(config.model_copy(update={"tasks": ["other"]}))
+            self.assertEqual([t.data.image for t in filtered.load()], [b.data.image])
+
+    def test_registry_taskset_uses_native_loader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            make_task(root, "registered")
+            cfg = taskset_config_type("verifiers-agentenv")(id="verifiers-agentenv")
+            with patch(
+                "verifiers.v1.tasksets.harbor.taskset.dataset_dir", return_value=root
+            ):
+                (row,) = AgentENVTaskset(cfg).load()
+            self.assertEqual(row.data.image, (root / "registered/environment").as_uri())
+
+
+class TemplateTests(unittest.IsolatedAsyncioTestCase):
+    def test_global_ubuntu_mirror_leaves_other_tasks_intact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dockerfile = Path(directory) / "Dockerfile"
+            source = "FROM debian:12\nWORKDIR /app\n"
+            dockerfile.write_text(source)
+            templates._configure_dockerfile(
+                dockerfile, "mirror.example/ubuntu:24.04", None
+            )
+            self.assertEqual(dockerfile.read_text(), source)
+
+    async def test_restricted_runtime_applies_agent_then_grading_network(self):
+        backend = AgentENVBackend(
+            AgentENVConfig(
+                import_path="verifiers_agentenv.runtime.AgentENVBackend",
+                allow=[],
+            )
+        )
+        backend._sandbox = AsyncMock()
+        await backend.prepare_execution(["http://192.168.200.15:28303/v1"])
+        backend._sandbox.update_network.assert_awaited_with(
+            {"allow_out": ["192.168.200.15"], "deny_out": ["0.0.0.0/0"]},
+            request_timeout=15,
+        )
+        await backend.prepare_execution(None)
+        backend._sandbox.update_network.assert_awaited_with(
+            {"allow_out": [], "deny_out": []},
+            request_timeout=15,
+        )
+
+    async def test_concurrent_build_and_context_invalidation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            context = make_task(Path(folder), "a b") / "environment"
+            store = {}
+            built = []
+
+            async def build(folder, source, digest, name, *args):
+                built.append(name)
+                await asyncio.sleep(0.01)
+                store[name] = templates.Template(name, "ready", 65536)
+
+            settings = {
+                "source": context.as_uri(),
+                "api_key": "fixture",
+                "aenv": Path("aenv"),
+                "api_url": "http://localhost",
+                "timeout": 2,
+                "cpu": 1,
+                "memory": 2,
+            }
+            with (
+                patch.object(templates, "_build", side_effect=build),
+                patch.object(
+                    templates,
+                    "_lookup",
+                    side_effect=lambda url, key, name, timeout: store.get(name),
+                ),
+            ):
+                results = await asyncio.gather(
+                    *(templates.ensure_template(**settings) for _ in range(5))
+                )
+                self.assertEqual(len(built), 1)
+                self.assertTrue(all(template == results[0] for template in results))
+                self.assertEqual(
+                    await templates.ensure_template(**settings), results[0]
+                )
+                (context / "seed").write_bytes(b"updated")
+                self.assertNotEqual(
+                    await templates.ensure_template(**settings), results[0]
+                )
+                self.assertEqual(len(built), 2)
+                await templates.ensure_template(**{**settings, "cpu": 2})
+                self.assertEqual(len(built), 3)
+
+    async def test_provider_alias_race_and_auth_errors(self):
+        settings = {
+            "source": "example.org/test:v1",
+            "api_key": "fixture",
+            "aenv": Path("aenv"),
+            "api_url": "http://localhost",
+            "timeout": 2,
+        }
+        other = templates.Template("winner", "ready", 65536)
+        with (
+            patch.object(
+                templates, "_build", side_effect=templates.BuildError("alias exists")
+            ),
+            patch.object(
+                templates,
+                "_lookup",
+                side_effect=[None, other],
+            ),
+        ):
+            self.assertEqual(await templates.ensure_template(**settings), other)
+        with (
+            patch.object(templates, "_lookup", side_effect=RuntimeError("HTTP 401")),
+            patch.object(
+                templates,
+                "_build",
+                new_callable=AsyncMock,
+            ) as build,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "401"):
+                await templates.ensure_template(**settings)
+            build.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()
