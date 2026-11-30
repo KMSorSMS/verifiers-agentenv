@@ -15,6 +15,27 @@ class AgentENVHarborConfig(HarborConfig):
     ignore_dockerfile: Literal[True] = True
 
 
+class AgentENVHarborTask(HarborTask):
+    def grading_task(self, runtime, *, scoring):
+        grader = super().grading_task(runtime, scoring=scoring)
+        if scoring.mode != "isolated":
+            return grader
+        directory = Path(self.data.task_dir)
+        if self.data.verifier and (directory / "tests/docker-compose.yaml").is_file():
+            source = directory / "tests/docker-compose.yaml"
+        elif (
+            self.data.verifier_image is None
+            and (self.data.verifier is None or self.data.verifier.fresh_copy)
+            and (directory / "environment/docker-compose.yaml").is_file()
+        ):
+            # A fresh copy needs the whole project, including sidecars. The
+            # running main container's image name is local to its guest.
+            source = directory / "environment/docker-compose.yaml"
+        else:
+            return grader
+        return grader.with_data(image=source.resolve().as_uri())
+
+
 class AgentENVTaskset(HarborTaskset, Taskset[HarborTask, AgentENVHarborConfig]):
     def _local_tasks(self, root: Path) -> Iterator[HarborTask]:
         root = root.resolve(strict=True)
@@ -38,21 +59,18 @@ class AgentENVTaskset(HarborTaskset, Taskset[HarborTask, AgentENVHarborConfig]):
             directory = Path(task.data.task_dir).resolve()
             env = directory / "environment"
             tests = directory / "tests"
-            if (env / "docker-compose.yaml").exists() or (
-                task.data.verifier and (tests / "docker-compose.yaml").exists()
-            ):
-                raise ValueError(
-                    f"{directory.name}: AgentENV supports single-container tasks"
-                )
             changes = {}
             # A declared OCI image has precedence, just as it does in Harbor.
-            if not task.data.image and (env / "Dockerfile").is_file():
+            solver_compose = (env / "docker-compose.yaml").is_file()
+            if solver_compose:
+                changes["upload_environment"] = False
+                changes["compose_build_dockerfile"] = (env / "Dockerfile").is_file()
+            elif not task.data.image and (env / "Dockerfile").is_file():
                 changes["image"] = env.as_uri()
                 changes["upload_environment"] = False
-            if (
-                task.data.verifier
-                and not task.data.verifier_image
-                and (tests / "Dockerfile").is_file()
-            ):
-                changes["verifier_image"] = tests.as_uri()
-            yield task.with_data(**changes)
+            if task.data.verifier and not task.data.verifier_image:
+                if (tests / "docker-compose.yaml").is_file():
+                    changes["verifier_image"] = (tests / "docker-compose.yaml").as_uri()
+                elif (tests / "Dockerfile").is_file():
+                    changes["verifier_image"] = tests.as_uri()
+            yield AgentENVHarborTask(task.data.model_copy(update=changes), task.config)

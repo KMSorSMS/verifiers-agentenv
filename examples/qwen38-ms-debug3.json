@@ -1,0 +1,40 @@
+{
+  "taskset": {
+    "tasks": [
+      "stack_overflow__60421630",
+      "kaggle_notebook__ashydv_telecom-churn-prediction-logistic-regression",
+      "ask_ubuntu__317"
+    ],
+    "local_tasks_dir": "/mnt/qjh002/models/yzwliam/rl-prj/seta-repro/tasks/SETA-Env/SETA_Synth"
+  },
+  "agent": {
+    "max_turns": 24,
+    "runtime": {
+      "type": "custom",
+      "import_path": "verifiers_agentenv.runtime.AgentENVBackend",
+      "api_url": "http://127.0.0.1:28300",
+      "aenv": "/mnt/qjh002/models/yzwliam/rl-prj/seta-repro/tools/agentenv/aenv",
+      "terminal_only": true,
+      "env": {
+        "APT_MIRROR_ROOT": "http://mirrors.tuna.tsinghua.edu.cn",
+        "PIP_EXTRA_INDEX_URL": "https://mirrors.aliyun.com/pypi/simple",
+        "PIP_INDEX_URL": "https://mirrors.aliyun.com/pypi/simple",
+        "UV_DEFAULT_INDEX": "https://mirrors.aliyun.com/pypi/simple",
+        "UV_INDEX_URL": "https://mirrors.aliyun.com/pypi/simple",
+        "UV_PYTHON_INSTALL_MIRROR": "https://registry.npmmirror.com/-/binary/python-build-standalone",
+        "UV_INSTALLER_GITHUB_BASE_URL": "https://gh-proxy.com/https://github.com"
+      }
+    },
+    "harness": {
+      "id": "terminus-2"
+    }
+  },
+  "interception": {
+    "type": "server",
+    "tunnel": {
+      "type": "custom",
+      "url": "http://192.168.200.15:28303",
+      "port": 28301
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "taskset": {
+    "tasks": ["nl2bash__004"],
+    "local_tasks_dir": "/mnt/qjh002/models/yzwliam/rl-prj/seta-repro/tasks/SETA_Synth"
+  },
+  "agent": {
+    "max_turns": 16,
+    "runtime": {
+      "type": "custom",
+      "import_path": "verifiers_agentenv.runtime.AgentENVBackend",
+      "image": "python:3.11-slim",
+      "api_url": "http://127.0.0.1:28300",
+      "aenv": "/mnt/qjh002/models/yzwliam/rl-prj/seta-repro/tools/agentenv/aenv",
+      "terminal_only": true,
+      "ubuntu_apt_mirror": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+      "ubuntu_image": "public.ecr.aws/docker/library/ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a"
+    },
+    "harness": {
+      "id": "terminus-2",
+      "env": {
+        "UV_DEFAULT_INDEX": "https://mirrors.aliyun.com/pypi/simple"
+      }
+    }
+  },
+  "interception": {
+    "type": "server",
+    "tunnel": {
+      "type": "custom",
+      "url": "http://192.168.200.15:28303",
+      "port": 28301
+    }
+  }
+}

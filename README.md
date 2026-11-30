@@ -66,12 +66,28 @@ python -m tinker_cookbook.recipes.verifiers_rl.train \
 - 普通单容器题优先采用题目声明的 OCI 镜像。只有 Dockerfile 时，从完整的 `environment/` 构建。显式的独立评分镜像或 `tests/Dockerfile` 用于独立评分 VM。原生 Harbor 负责指令、测试注入、评分和奖励读取。
 - 模板别名取决于构建输入、CPU、内存和启动选项。原始文件、权限或符号链接目标发生变化会得到新别名。OCI 标签与 Dockerfile 的 `FROM` 如需精确复现，应固定 digest。
 - 每条 rollout 创建新 VM。默认继承模板的工作目录；显式 Harbor 工作目录优先。默认保留镜像启动约定；`terminal_only=true` 适用于这些交互式 Bash 题，显式禁用构建快照时的应用启动命令。
-- CPU 与内存传给模板构建器。warm VM 继承模板磁盘，插件检查容量是否满足任务要求。GPU、Compose 服务以及 AgentENV 无法表达的网络规则会报错。当前支持的题目格式为所安装的 Verifiers 能解析的单步 Harbor 任务。
-- 程序默认使用原始 Dockerfile。需要复用现场的 Ubuntu 24.04 下载镜像时，可选设 `ubuntu_image` 和 `ubuntu_apt_mirror`。这些设置只作用于临时构建副本，并参与缓存标识。
+- CPU 与内存传给模板构建器。warm VM 继承模板磁盘，插件检查容量是否满足任务要求。GPU 请求和 AgentENV 无法表达的网络规则会报错。题目格式以当前 Verifiers 能解析的单步 Harbor 任务为准。
+- 在 `agent.runtime.env` 填写构建和沙盒命令共用的环境变量，例如 `{"UV_DEFAULT_INDEX": "https://mirrors.aliyun.com/pypi/simple", "UV_PYTHON_INSTALL_MIRROR": "https://registry.npmmirror.com/-/binary/python-build-standalone"}`。插件在临时 Dockerfile 的各阶段声明构建参数，创建沙盒时传入相同的值。题目显式声明的 Compose 服务环境和构建参数优先。仅供 harness 使用的变量仍写在 `agent.harness.env`。
+- APT 换源可在 `agent.runtime.env` 设置 `"APT_MIRROR_ROOT": "http://mirrors.tuna.tsinghua.edu.cn"`。填镜像站根地址。插件在构建阶段的第一条 shell 或 APT 命令前处理 Debian、Ubuntu 的官方源，并在普通沙盒、Compose 工作容器就绪后检查一次。源文件中的仓库路径、发行版、组件、签名密钥和第三方仓库均保留。基础镜像已安装 CA 证书时也可使用 HTTPS。
+- 旧配置 `ubuntu_apt_mirror` 仍支持首条 `FROM` 整行为 `FROM ubuntu:24.04` 的 Dockerfile。启用 `APT_MIRROR_ROOT` 时优先使用新设置。`ubuntu_image` 仍独立控制基础镜像替换。
 - 插件不转换多轮模型轨迹。Cookbook 使用所安装版本的 Verifiers 轨迹转换逻辑。
 
-运行回归测试：
+## Compose 题目
+
+Harbor 任务可以用 `environment/docker-compose.yaml` 声明工作容器 `main` 及其依赖服务。每条 rollout 拥有独立的 AgentENV VM。各服务按 Compose 定义启动，harness 在 `main` 内运行，评分采集按 Harbor 声明的服务名读取数据。独立评分可以使用新的整套项目，也可以在 `tests/docker-compose.yaml` 指定自己的项目。
+
+训练客户端需要 `docker compose` v2 或以上来解析 Harbor 的变量和日志卷。将 `agent.runtime.aenv` 指向 [AgentENV v0.2.5 发布包](https://github.com/kvcache-ai/AgentENV/releases/tag/v0.2.5) 中的 `aenv`，同目录放置 `aenv-compose-plan` 和 `aenv-buildctl`。AgentENV 服务端须能构建服务镜像，并从镜像及附加磁盘启动 Compose VM。默认由 CLI 在首次使用时构建官方 Compose guest 镜像。已有该镜像时，可用 `agent.runtime.compose_base_image` 指定其引用。
+
+保留题目原有 `tasks` 清单即可。客户端本地 bind、外部卷和网络，以及超出 AgentENV planner 支持范围的 Compose 选项会报错。项目内服务共享数据可用命名卷。
+
+在插件源码目录运行回归测试：
 
 ```bash
-python -m unittest discover -s ../verifiers-agentenv/tests -v
+python -m unittest discover -s tests -v
+```
+
+在 Compose 服务端可用后，可以单独运行双服务集成测试。此测试使用当前 `PATH` 中的 `aenv`、现有的 `E2B_API_KEY` 和本机 28300 端口；首次运行会构建 guest 和测试服务镜像。测试会从 `main` 通过服务名访问另一容器，写入共享卷，然后停止 `main` 并从侧车读回文件。结束时释放测试 VM。
+
+```bash
+AGENTENV_COMPOSE_SMOKE=1 python -m unittest discover -s tests -p test_compose_live.py -v
 ```
