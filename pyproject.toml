@@ -11,7 +11,12 @@ requires-python = ">=3.12"
 dependencies = [
     "verifiers[harbor]",
     "e2b==2.28.0",
+    "e2b-dockerfile-utils",
+    "PyYAML",
 ]
 
 [tool.setuptools]
 packages = ["verifiers_agentenv"]
+
+[tool.setuptools.package-data]
+verifiers_agentenv = ["apt-mirror.sh"]

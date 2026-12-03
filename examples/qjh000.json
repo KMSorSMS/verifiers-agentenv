@@ -1,8 +1,10 @@
 {
   "taskset": {
+    "tasks": ["nl2bash__004"],
     "local_tasks_dir": "/mnt/qjh002/models/yzwliam/rl-prj/seta-repro/tasks/SETA_Synth"
   },
   "agent": {
+    "max_turns": 20,
     "runtime": {
       "type": "custom",
       "import_path": "verifiers_agentenv.runtime.AgentENVBackend",
@@ -11,6 +13,13 @@
       "terminal_only": true,
       "ubuntu_apt_mirror": "http://mirrors.tuna.tsinghua.edu.cn/ubuntu",
       "ubuntu_image": "public.ecr.aws/docker/library/ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a"
+    },
+    "harness": {
+      "id": "opencode",
+      "env": {
+        "npm_config_registry": "https://registry.npmmirror.com",
+        "UV_DEFAULT_INDEX": "https://mirrors.aliyun.com/pypi/simple"
+      }
     }
   },
   "interception": {

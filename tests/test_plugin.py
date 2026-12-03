@@ -1,13 +1,16 @@
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from verifiers.v1.errors import SandboxError
 from verifiers.v1.tasksets.harbor.taskset import verifier_box_data
 from verifiers.v1.utils.compile import resolve_runtime_config
 from verifiers.v1.utils.loaders import load_taskset, taskset_config_type
-from verifiers_agentenv import AgentENVTaskset, templates
+from verifiers_agentenv import AgentENVTaskset, compose_project, templates
+from verifiers_agentenv.compose_service import ComposeServiceBackend
 from verifiers_agentenv.runtime import AgentENVBackend, AgentENVConfig
 
 
@@ -184,6 +187,169 @@ class TemplateTests(unittest.IsolatedAsyncioTestCase):
                 await templates.ensure_template(**settings)
             build.assert_not_awaited()
 
+
+    def test_curl_guard_injects_build_arg_and_curlrc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dockerfile = Path(directory) / "Dockerfile"
+            dockerfile.write_text("FROM ubuntu:24.04\nRUN echo hi\n")
+            templates._configure_dockerfile(dockerfile, None, None, curl_guard=True)
+            text = dockerfile.read_text()
+            self.assertIn("ARG CURL_HOME=/etc/seta-build-curl", text)
+            self.assertIn("speed-time = 30", text)
+            self.assertLess(text.index("speed-time = 30"), text.index("RUN echo hi"))
+
+    def test_curl_guard_reapplies_after_user_switch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dockerfile = Path(directory) / "Dockerfile"
+            dockerfile.write_text(
+                "FROM ubuntu:24.04\nRUN echo first\nUSER root\nRUN echo second\n"
+            )
+            templates._configure_dockerfile(dockerfile, None, None, curl_guard=True)
+            text = dockerfile.read_text()
+            self.assertEqual(text.count("speed-time = 30"), 2)
+            self.assertLess(
+                text.rindex("speed-time = 30"), text.index("RUN echo second")
+            )
+
+    def test_compose_prepare_builds_enables_curl_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            task_root = base / "task"
+            env_dir = task_root / "environment"
+            env_dir.mkdir(parents=True)
+            dockerfile = env_dir / "Dockerfile"
+            dockerfile.write_text("FROM ubuntu:24.04\nRUN echo compose\n")
+            document = {
+                "services": {
+                    "main": {
+                        "build": {"context": ".", "dockerfile": "Dockerfile"},
+                    }
+                }
+            }
+            config = AgentENVConfig(
+                import_path="verifiers_agentenv.runtime.AgentENVBackend"
+            )
+            build_names, _ = compose_project._prepare_builds(
+                document, task_root, env_dir, config
+            )
+            self.assertEqual(build_names, ["main"])
+            text = dockerfile.read_text()
+            self.assertIn("ARG CURL_HOME=/etc/seta-build-curl", text)
+            self.assertIn("speed-time = 30", text)
+            self.assertLess(text.index("speed-time = 30"), text.index("RUN echo compose"))
+
+    def test_compose_service_shares_scripts_dir(self):
+        self.assertEqual(ComposeServiceBackend.scripts_dir, AgentENVBackend.scripts_dir)
+        self.assertEqual(ComposeServiceBackend.scripts_dir, "/var/tmp/vf-scripts")
+
+    async def test_build_error_inherits_and_surfaces_as_sandbox_error(self):
+        self.assertTrue(issubclass(templates.BuildError, SandboxError))
+        config = AgentENVConfig(
+            import_path="verifiers_agentenv.runtime.AgentENVBackend",
+            image="ubuntu:24.04",
+        )
+        backend = AgentENVBackend(config)
+        with (
+            patch.dict(os.environ, {"E2B_API_KEY": "fixture"}),
+            patch(
+                "verifiers_agentenv.runtime.ensure_template",
+                AsyncMock(side_effect=templates.BuildError("build exited 1")),
+            ),
+        ):
+            with self.assertRaises(SandboxError) as ctx:
+                await backend.start()
+        self.assertIs(type(ctx.exception), SandboxError)
+        self.assertIn("build exited 1", str(ctx.exception))
+
+    async def test_transient_build_error_retries_with_r2_alias(self):
+        with tempfile.TemporaryDirectory() as folder:
+            context = make_task(Path(folder), "flaky") / "environment"
+            store = {}
+            built = []
+
+            async def build(folder, source, digest, name, *args):
+                built.append(name)
+                if len(built) == 1:
+                    store[name] = templates.Template(name, "error", 0)
+                    raise templates.BuildError("transient DNS timeout")
+                store[name] = templates.Template(name, "ready", 65536)
+
+            settings = {
+                "source": context.as_uri(),
+                "api_key": "fixture",
+                "aenv": Path("aenv"),
+                "api_url": "http://localhost",
+                "timeout": 120,
+                "build_retries": 1,
+                "retry_delay_s": 0,
+            }
+            with (
+                patch.object(templates, "_build", side_effect=build),
+                patch.object(
+                    templates,
+                    "_lookup",
+                    side_effect=lambda url, key, name, timeout: store.get(name),
+                ),
+            ):
+                results = await asyncio.gather(
+                    *(templates.ensure_template(**settings) for _ in range(4))
+                )
+            self.assertEqual(len(built), 2)
+            self.assertTrue(built[1].endswith("-r2"))
+            self.assertTrue(all(r.id == built[1] and r.status == "ready" for r in results))
+
+    def test_ensure_template_retries_when_waited_build_ends_in_error(self) -> None:
+        """If another worker's in-flight build finishes in error, retry on -r2."""
+        from verifiers_agentenv import templates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Path(tmp)
+            (ctx / "Dockerfile").write_text("FROM alpine:3.20\n")
+            states: dict[str, list[templates.Template | None]] = {}
+            built_aliases: list[str] = []
+
+            def fake_lookup(api_url, api_key, alias, timeout):
+                if alias.endswith("-r2"):
+                    if alias in built_aliases:
+                        return templates.Template(id="tpl-r2", status="ready", disk_mb=4096)
+                    return None
+                seq = states.setdefault(
+                    alias,
+                    [
+                        templates.Template(id="tpl-1", status="building", disk_mb=4096),
+                        templates.Template(id="tpl-1", status="error", disk_mb=4096),
+                    ],
+                )
+                return seq.pop(0) if len(seq) > 1 else seq[0]
+
+            async def fake_build(context, source, digest, alias, *args, **kwargs):
+                built_aliases.append(alias)
+
+            async def fast_sleep(_delay):
+                return None
+
+            with (
+                unittest.mock.patch.object(templates, "_lookup", side_effect=fake_lookup),
+                unittest.mock.patch.object(templates, "_build", side_effect=fake_build),
+                unittest.mock.patch.object(templates.asyncio, "sleep", side_effect=fast_sleep),
+            ):
+                tpl = asyncio.run(
+                    templates.ensure_template(
+                        source=ctx.as_uri(),
+                        cpu=1,
+                        memory=1,
+                        terminal_only=True,
+                        api_url="http://127.0.0.1:28300",
+                        api_key="k",
+                        aenv=Path("aenv"),
+                        timeout=60,
+                        build_retries=2,
+                        retry_delay_s=0.0,
+                    )
+                )
+            self.assertEqual(tpl.id, "tpl-r2")
+            self.assertEqual(len(built_aliases), 1)
+            self.assertTrue(built_aliases[0].endswith("-r2"))
 
 if __name__ == "__main__":
     unittest.main()
