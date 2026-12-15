@@ -65,7 +65,7 @@ python -m tinker_cookbook.recipes.verifiers_rl.train \
 
 - 普通单容器题优先采用题目声明的 OCI 镜像。只有 Dockerfile 时，从完整的 `environment/` 构建。显式的独立评分镜像或 `tests/Dockerfile` 用于独立评分 VM。原生 Harbor 负责指令、测试注入、评分和奖励读取。
 - 模板别名取决于构建输入、CPU、内存和启动选项。原始文件、权限或符号链接目标发生变化会得到新别名。OCI 标签与 Dockerfile 的 `FROM` 如需精确复现，应固定 digest。
-- 每条 rollout 创建新 VM。默认继承模板的工作目录；显式 Harbor 工作目录优先。默认保留镜像启动约定；`terminal_only=true` 适用于这些交互式 Bash 题，显式禁用构建快照时的应用启动命令。
+- 每条 rollout 创建新 VM。默认继承模板的工作目录；显式 Harbor 工作目录优先。默认保留镜像启动约定；`terminal_only=true` 禁用构建快照时的启动命令，但在沙箱启动后按 Harbor Docker 语义运行本地 Dockerfile 声明的 `ENTRYPOINT`。
 - CPU 与内存传给模板构建器。warm VM 继承模板磁盘，插件检查容量是否满足任务要求。GPU 请求和 AgentENV 无法表达的网络规则会报错。题目格式以当前 Verifiers 能解析的单步 Harbor 任务为准。
 - 在 `agent.runtime.env` 填写构建和沙盒命令共用的环境变量，例如 `{"UV_DEFAULT_INDEX": "https://mirrors.aliyun.com/pypi/simple", "UV_PYTHON_INSTALL_MIRROR": "https://registry.npmmirror.com/-/binary/python-build-standalone"}`。插件在临时 Dockerfile 的各阶段声明构建参数，创建沙盒时传入相同的值。题目显式声明的 Compose 服务环境和构建参数优先。仅供 harness 使用的变量仍写在 `agent.harness.env`。
 - APT 换源可在 `agent.runtime.env` 设置 `"APT_MIRROR_ROOT": "http://mirrors.tuna.tsinghua.edu.cn"`。填镜像站根地址。插件在构建阶段的第一条 shell 或 APT 命令前处理 Debian、Ubuntu 的官方源，并在普通沙盒、Compose 工作容器就绪后检查一次。源文件中的仓库路径、发行版、组件、签名密钥和第三方仓库均保留。基础镜像已安装 CA 证书时也可使用 HTTPS。

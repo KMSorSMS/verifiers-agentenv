@@ -22,8 +22,10 @@ def start(pid=7):
 
 def data(out=b"", err=b""):
     event = process_pb2.ProcessEvent()
-    event.data.stdout = out
-    event.data.stderr = err
+    if out:
+        event.data.stdout = out
+    elif err:
+        event.data.stderr = err
     return SimpleNamespace(event=event)
 
 
@@ -96,6 +98,25 @@ class StreamWatchdogTests(unittest.IsolatedAsyncioTestCase):
         box = sandbox(pids=(99,))
         with self.assertRaisesRegex(SandboxError, "sandbox died"):
             await self.exit_code(events, box)
+
+    async def test_buffered_exit_survives_dead_probe(self):
+        # Simulate event-loop stall past idle_timeout: PID already exited (absent from
+        # commands.list()), while its buffered data + end frames arrive during the grace drain.
+        events = ScriptedEvents([(0, start()), (0.07, data(b"KeyError")), (0, end(1))])
+        box = sandbox(pids=(99,))
+        process = AgentENVProcess(box, SimpleNamespace(), 7, events, idle_timeout=0.05)
+        code = await asyncio.wait_for(process.wait(), timeout=3.0)
+        self.assertEqual(code, 1)
+        out = b"".join([chunk async for chunk in process.stdout])
+        self.assertEqual(out, b"KeyError")
+
+    async def test_stale_frame_after_dead_probe_still_fails_within_grace(self):
+        # If one buffered frame arrives after dead probe and the stream then stalls forever,
+        # draining_dead stays active and fails within grace instead of another full idle_timeout.
+        events = ScriptedEvents([(0, start()), (0.07, data(b"partial")), (None, None)])
+        box = sandbox(pids=(99,))
+        with self.assertRaisesRegex(SandboxError, "sandbox died"):
+            await self.exit_code(events, box, timeout=1.0, idle=0.05)
 
     async def test_unknown_verdict_gives_up_after_three_probes(self):
         events = ScriptedEvents([(0, start()), (None, None)])

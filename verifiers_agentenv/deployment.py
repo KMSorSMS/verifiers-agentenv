@@ -108,7 +108,7 @@ class AgentENVDeployment(Deployment):
             if self.backend.config.env.get("APT_MIRROR_ROOT"):
                 workspace = self.execution_backend.bind(env={}).with_user("root")
                 result = await workspace.run(
-                    ["/bin/sh", "-ec", APT_MIRROR_SCRIPT], {}
+                    ["/bin/sh", "-ec", "mkdir -p /var/tmp && export TMPDIR=/var/tmp\n" + APT_MIRROR_SCRIPT], {}
                 )
                 if result.exit_code:
                     raise SandboxError(
