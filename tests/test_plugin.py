@@ -351,5 +351,130 @@ class TemplateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(built_aliases), 1)
             self.assertTrue(built_aliases[0].endswith("-r2"))
 
+    def test_inline_apt_and_uv_installer_mirrors_rewritten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dockerfile = Path(directory) / "Dockerfile"
+            dockerfile.write_text(
+                "FROM debian:bookworm-slim\n"
+                "RUN echo 'deb [trusted=yes] http://deb.debian.org/debian bookworm main' > /etc/apt/sources.list && "
+                "echo 'deb http://security.debian.org/debian-security bookworm-security main' >> /etc/apt/sources.list\n"
+                "RUN curl -LsSf https://astral.sh/uv/0.10.11/install.sh | sh\n"
+                "RUN curl -LsSf https://astral.sh/uv/install.sh | sh\n"
+            )
+            templates._configure_dockerfile(
+                dockerfile,
+                None,
+                None,
+                env_names={
+                    "APT_MIRROR_ROOT": "http://mirrors.tuna.tsinghua.edu.cn",
+                    "UV_INSTALLER_GITHUB_BASE_URL": "https://gh-proxy.com/https://github.com",
+                },
+                curl_guard=True,
+            )
+            text = dockerfile.read_text()
+            self.assertIn("http://mirrors.tuna.tsinghua.edu.cn/debian bookworm main", text)
+            self.assertIn(
+                "http://mirrors.tuna.tsinghua.edu.cn/debian-security bookworm-security main",
+                text,
+            )
+            self.assertNotIn("http://deb.debian.org/debian", text)
+            self.assertIn(
+                "https://gh-proxy.com/https://github.com/astral-sh/uv/releases/download/0.10.11/uv-installer.sh",
+                text,
+            )
+            self.assertIn(
+                "https://gh-proxy.com/https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh",
+                text,
+            )
+
+    async def test_zombie_waiting_template_cleaned_and_retried_after_build_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            context = make_task(Path(folder), "zombie") / "environment"
+            store: dict[str, templates.Template] = {}
+            built: list[str] = []
+            deleted: list[str] = []
+
+            async def build(folder, source, digest, name, *args):
+                built.append(name)
+                if len(built) == 1:
+                    store[name] = templates.Template("tpl-zombie", "waiting", 0)
+                    raise templates.BuildError("AgentENV build exited 1\nConnection reset")
+                store[name] = templates.Template("tpl-ok", "ready", 65536)
+
+            def fake_delete(api_url, api_key, tid, timeout):
+                deleted.append(tid)
+                for k in [k for k, v in store.items() if v.id == tid]:
+                    store.pop(k, None)
+                return True
+
+            settings = {
+                "source": context.as_uri(),
+                "api_key": "fixture",
+                "aenv": Path("aenv"),
+                "api_url": "http://localhost",
+                "timeout": 120,
+                "build_retries": 1,
+                "retry_delay_s": 0,
+            }
+            with (
+                patch.object(templates, "_build", side_effect=build),
+                patch.object(
+                    templates,
+                    "_lookup",
+                    side_effect=lambda url, key, name, timeout: store.get(name),
+                ),
+                patch.object(templates, "_delete_template", side_effect=fake_delete),
+            ):
+                result = await templates.ensure_template(**settings)
+            self.assertEqual(result.id, "tpl-ok")
+            self.assertEqual(deleted, ["tpl-zombie"])
+            self.assertEqual(len(built), 2)
+
+    async def test_stale_preexisting_waiting_template_is_deleted_and_rebuilt(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as folder:
+            context = make_task(Path(folder), "stale") / "environment"
+            stale_tpl = templates.Template(
+                "tpl-stale", "waiting", 0, updated_at=time.time() - 3600
+            )
+            store: dict[str, templates.Template] = {}
+            deleted: list[str] = []
+            built: list[str] = []
+
+            def fake_lookup(url, key, name, timeout):
+                if name not in store and not deleted:
+                    store[name] = stale_tpl
+                return store.get(name)
+
+            def fake_delete(api_url, api_key, tid, timeout):
+                deleted.append(tid)
+                for k in [k for k, v in store.items() if v.id == tid]:
+                    store.pop(k, None)
+                return True
+
+            async def build(folder, source, digest, name, *args):
+                built.append(name)
+                store[name] = templates.Template("tpl-fresh", "ready", 65536)
+
+            with (
+                patch.object(templates, "_lookup", side_effect=fake_lookup),
+                patch.object(templates, "_delete_template", side_effect=fake_delete),
+                patch.object(templates, "_build", side_effect=build),
+            ):
+                result = await templates.ensure_template(
+                    source=context.as_uri(),
+                    api_key="fixture",
+                    aenv=Path("aenv"),
+                    api_url="http://localhost",
+                    timeout=120,
+                    build_retries=1,
+                    retry_delay_s=0,
+                )
+            self.assertEqual(result.id, "tpl-fresh")
+            self.assertEqual(deleted, ["tpl-stale"])
+            self.assertEqual(len(built), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
